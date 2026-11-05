@@ -1,4 +1,4 @@
-"""Command line: ``uv-release-manager check | bump | gh-release``"""
+"""Command line: ``uv-release-manager check | bump | update | gh-release``"""
 
 import argparse
 import os
@@ -12,6 +12,8 @@ from packaging.version import InvalidVersion, Version
 
 from . import repo
 from .git import GitError, git, tag_version
+from . import update
+from .pypi import PackageIndexError
 from .sources import Project, bump, check_sources
 
 
@@ -27,17 +29,27 @@ def report_sources(statuses) -> int:
             say("✗", f"{status.name}: {status.error}")
             errors += 1
             continue
+        where = "uv.lock" if status.locked else "remote"
         for dep in status.ok:
             say(
                 "✓",
-                f"{status.name}: {status.tag} ({status.commit[:12]}),"
+                f"{status.name}: {status.tag} ({status.commit[:12]}, {where}),"
                 f" {dep.where} require {dep.requirement.specifier}",
             )
+        for dep in status.ahead:
+            say(
+                "✗",
+                f"{status.name}: the source is {status.version}"
+                f" ({status.commit[:12]}, {where}) but {dep.where} require a"
+                f" newer, untested version ({dep.requirement}): run bump or update",
+            )
+            errors += 1
         for dep in status.outdated:
             say(
                 "✗",
                 f"{status.name}: the source is {status.version}"
-                f" ({status.commit[:12]}) but {dep.where} allow older versions"
+                f" ({status.commit[:12]}, {where}) but {dep.where} allow older"
+                " versions"
                 f" ({dep.requirement}): run bump",
             )
             errors += 1
@@ -101,6 +113,70 @@ def cliff(root: Path, *args: str) -> subprocess.CompletedProcess:
         text=True,
         env={**os.environ, "NO_COLOR": "1"},
     )
+
+
+def choose(c: "update.Candidates", to: str | None) -> tuple | None:
+    """The release to move the source to (asks the user if ``to`` is None)"""
+    options = {}
+    if c.next is not None:
+        options["n"] = ("next release containing it", c.next)
+    if c.latest is not None and c.latest != c.next:
+        options["l"] = ("latest release containing it", c.latest)
+    if not options:
+        say("✗", f"{c.name}: no release on PyPI contains {c.commit[:12]} yet")
+        return None
+    if to is not None:
+        return c.next if to == "next" else c.latest
+    if not sys.stdin.isatty():
+        raise RuntimeError("not interactive: use --to next or --to latest")
+
+    for key, (label, (_, tag)) in options.items():
+        say(f"  [{key}] {label}: {tag}")
+    say("  [s] skip")
+    default = next(iter(options))
+    while True:
+        answer = input(f"  Choice [{default}]: ").strip().lower() or default
+        if answer == "s":
+            return None
+        if answer in options:
+            return options[answer][1]
+
+
+def cmd_update(root: Path, args) -> int:
+    project = Project(root / "pyproject.toml")
+    locked = update.locked(project)
+    changes = []
+    for name, source, deps in update.git_sources(project):
+        if args.packages and name not in args.packages:
+            continue
+        try:
+            c = update.candidates(name, dict(source), locked.get(name))
+        except (GitError, PackageIndexError) as e:
+            say("✗", str(e))
+            continue
+        at = f"{c.commit[:12]} ({'uv.lock' if name in locked else 'remote'})"
+        if c.current is not None and (
+            not args.all or c.latest is None or c.latest <= c.current
+        ):
+            say("✓", f"{name}: {at} is release {c.current[1]}")
+            continue
+        state = (
+            f"is release {c.current[1]}" if c.current else "is not a released version"
+        )
+        say("?", f"{name}: {at} {state}")
+        if (release := choose(c, args.to)) is None:
+            continue
+        for change in update.set_release(
+            project, name, deps, release, args.drop_source
+        ):
+            say("↑", change)
+            changes.append(change)
+
+    if changes and not args.dry_run:
+        project.save()
+        if (root / "uv.lock").exists():
+            subprocess.run(["uv", "lock"], cwd=root, check=True)
+    return 0
 
 
 def next_version(root: Path) -> str:
@@ -206,6 +282,33 @@ def main(argv=None):
     bump_parser.add_argument("--dry-run", action="store_true")
     bump_parser.set_defaults(func=cmd_bump)
 
+    update_parser = sub.add_parser(
+        "update",
+        help="move git sources to releases (the next or the latest release"
+        " containing the pinned commit)",
+    )
+    update_parser.add_argument(
+        "packages", nargs="*", help="sources to update (default: all)"
+    )
+    update_parser.add_argument(
+        "--to",
+        choices=["next", "latest"],
+        help="do not ask: the next or the latest release containing the commit",
+    )
+    update_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="also propose the latest release for sources already at a release",
+    )
+    update_parser.add_argument(
+        "--drop-source",
+        action="store_true",
+        help="remove the git source (the release is on PyPI) instead of pointing"
+        " it to the release tag",
+    )
+    update_parser.add_argument("--dry-run", action="store_true")
+    update_parser.set_defaults(func=cmd_update)
+
     release = sub.add_parser(
         "gh-release",
         help="check, then create a GitHub release (which triggers the publish"
@@ -224,7 +327,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.func(args.root.resolve(), args)
-    except (GitError, RuntimeError, ValueError) as e:
+    except (GitError, PackageIndexError, RuntimeError, ValueError) as e:
         say("✗", str(e))
         return 1
 

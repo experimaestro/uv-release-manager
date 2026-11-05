@@ -93,3 +93,49 @@ def test_bound_already_above(make_repo, tmp_path):
     path.write_text(path.read_text().replace("lib-a>=0.1", "lib-a>=0.3"))
     a = by_name(check_sources(Project(path)))["lib-a"]
     assert [d.extra for d in a.ok] == [None]
+
+
+def test_bound_above_tested(make_repo, tmp_path):
+    """A lower bound above the source version requires an untested release"""
+    path = setup(make_repo, tmp_path)
+    path.write_text(path.read_text().replace("lib-a>=0.1", "lib-a>=0.5"))
+    project = Project(path)
+    a = by_name(check_sources(project))["lib-a"]
+    assert [d.extra for d in a.ahead] == [None]
+    bump(project, check_sources(project))
+    assert '"lib-a>=0.3.0"' in tomlkit_dump(project)
+
+
+def tomlkit_dump(project):
+    import tomlkit
+
+    return tomlkit.dumps(project.document)
+
+
+def test_not_on_pypi(make_repo, tmp_path, index):
+    index.missing.add(("lib-a", "0.3.0"))
+    a = by_name(check_sources(Project(setup(make_repo, tmp_path))))["lib-a"]
+    assert "not on PyPI" in a.error
+
+
+def test_locked_commit(make_repo, tmp_path):
+    """The commit of uv.lock is checked, not the tip of the branch"""
+    path = setup(make_repo, tmp_path)
+    b = tmp_path / "lib-b"
+    old = git(b, "rev-parse", "HEAD")  # tagged 2.1.0
+    commit(b, "fix: after the release")
+    locked = commit(b, "fix: another one")
+
+    # The branch tip is not released
+    assert "not a released" in by_name(check_sources(Project(path)))["lib-b"].error
+
+    lock = path.parent / "uv.lock"
+    lock.write_text(
+        f'[[package]]\nname = "lib-b"\nversion = "2.1.0"\n'
+        f'source = {{ git = "{b}?branch=main#{old}" }}\n'
+    )
+    status = by_name(check_sources(Project(path)))["lib-b"]
+    assert status.locked and str(status.version) == "2.1.0"
+
+    lock.write_text(lock.read_text().replace(old, locked))
+    assert "not a released" in by_name(check_sources(Project(path)))["lib-b"].error

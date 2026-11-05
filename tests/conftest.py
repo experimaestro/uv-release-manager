@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 
 @pytest.fixture(autouse=True)
@@ -42,3 +44,30 @@ def make_repo(tmp_path):
         return repo
 
     return make
+
+
+class FakeIndex:
+    """Every version is published on the (fake) index, except the missing ones"""
+
+    def __init__(self):
+        self.missing: set[tuple[str, str]] = set()
+
+    def published_versions(self, name):
+        index = self
+
+        class Versions:
+            def __contains__(self, version):
+                key = (canonicalize_name(name), str(Version(str(version))))
+                return key not in index.missing
+
+        return Versions()
+
+
+@pytest.fixture(autouse=True)
+def index(monkeypatch, tmp_path):
+    fake = FakeIndex()
+    monkeypatch.setattr(
+        "uv_release_manager.pypi.published_versions", fake.published_versions
+    )
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    return fake
