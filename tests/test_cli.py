@@ -51,7 +51,7 @@ def test_check_outdated_then_bump(app, capsys):
 
     # The bump is not committed
     assert run(app, "check") == 1
-    assert "uncommitted changes" in capsys.readouterr().out
+    assert "uncommitted changes (pyproject.toml)" in capsys.readouterr().out
     git(app, "commit", "-q", "-am", "build(deps): lib 0.2.0")
     assert run(app, "check") == 1
     assert "not pushed" in capsys.readouterr().out
@@ -83,6 +83,22 @@ def test_gh_release_fails_fast(app, capsys, monkeypatch):
     # Not a version
     assert run(app, "gh-release", "next") == 1
     assert not calls
+
+
+def test_first_release(make_repo, tmp_path, capsys):
+    """No version tag yet: v0.1.0"""
+    app = make_repo("first")
+    (app / "pyproject.toml").write_text('[project]\nname = "first"\nversion = "0"\n')
+    (app / "cliff.toml").write_text('[git]\ntag_pattern = "v[0-9].*"\n')
+    git(app, "add", ".")
+    git(app, "commit", "-q", "-m", "feat: first")
+    remote = tmp_path / "first.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(app, "remote", "add", "origin", str(remote))
+    git(app, "push", "-q", "-u", "origin", "main")
+
+    assert run(app, "gh-release", "--dry-run") == 0
+    assert "gh release create v0.1.0" in capsys.readouterr().out
 
 
 def test_normalize_tag(make_repo):

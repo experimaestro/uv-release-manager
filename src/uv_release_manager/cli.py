@@ -1,6 +1,7 @@
 """Command line: ``uv-release-manager check | bump | gh-release``"""
 
 import argparse
+import os
 import shlex
 import subprocess
 import sys
@@ -88,11 +89,27 @@ def cmd_bump(root: Path, args) -> int:
     return 1 if unreleased else 0
 
 
+#: Version of the first release (no version tag yet)
+INITIAL_VERSION = "0.1.0"
+
+
+def cliff(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git-cliff", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "NO_COLOR": "1"},
+    )
+
+
 def next_version(root: Path) -> str:
     """Next version tag from the conventional commits (git-cliff)"""
-    result = subprocess.run(
-        ["git-cliff", "--bumped-version"], cwd=root, capture_output=True, text=True
-    )
+    tags = git("tag", "--list", cwd=root).split()
+    if not any(tag_version(t) is not None for t in tags):
+        # git-cliff proposes 0.1.0, which may not match its tag pattern
+        return INITIAL_VERSION
+    result = cliff(root, "--bumped-version")
     if result.returncode != 0:
         raise RuntimeError(f"git-cliff --bumped-version: {result.stderr.strip()}")
     return result.stdout.strip().splitlines()[-1]
@@ -112,12 +129,7 @@ def normalize_tag(version: str, root: Path) -> str:
 
 
 def release_notes(root: Path, tag: str) -> str:
-    result = subprocess.run(
-        ["git-cliff", "--unreleased", "--tag", tag, "--strip", "header"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
+    result = cliff(root, "--unreleased", "--tag", tag, "--strip", "header")
     return result.stdout if result.returncode == 0 else ""
 
 

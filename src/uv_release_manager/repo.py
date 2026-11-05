@@ -16,9 +16,10 @@ class Check:
 
 def clean_tree(root: Path) -> Check:
     """No uncommitted changes to tracked files"""
-    changes = git("status", "--porcelain", "--untracked-files=no", cwd=root)
+    # Staged and unstaged changes to tracked files
+    changes = git("diff", "--name-only", "HEAD", cwd=root)
     if changes:
-        files = ", ".join(line[3:] for line in changes.splitlines()[:5])
+        files = ", ".join(changes.splitlines()[:5])
         return Check("clean", False, f"uncommitted changes ({files})")
     return Check("clean", True, "no uncommitted changes")
 
