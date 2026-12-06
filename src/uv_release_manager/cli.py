@@ -13,6 +13,7 @@ from packaging.version import InvalidVersion, Version
 from . import repo
 from .git import GitError, git, tag_version
 from . import update
+from .pinned import ERROR, WARNING, check_pinned
 from .pypi import PackageIndexError
 from .sources import Project, bump, check_sources
 
@@ -58,10 +59,25 @@ def report_sources(statuses) -> int:
     return errors
 
 
-def run_checks(root: Path, args) -> int:
-    """All the release checks; returns the number of failures"""
+def report_pinned(findings) -> int:
+    """Prints the status of the pinned sources; returns the number of errors"""
+    for finding in findings:
+        say(finding.level, finding.message)
+    if warnings := sum(f.level == WARNING for f in findings):
+        say(WARNING, f"{warnings} warning(s)")
+    return sum(f.level == ERROR for f in findings)
+
+
+def run_checks(root: Path, args, allow_git: bool = False) -> int:
+    """All the release checks; returns the number of failures
+
+    :param allow_git: accept git sources that are not releases
+    """
     project = Project(root / "pyproject.toml")
-    errors = report_sources(check_sources(project))
+    if allow_git:
+        errors = report_pinned(check_pinned(project))
+    else:
+        errors = report_sources(check_sources(project))
     checks = [repo.clean_tree(root), repo.lock_up_to_date(root)]
     if not args.no_push_check:
         checks.append(repo.pushed(root, fetch=not args.no_fetch))
@@ -78,6 +94,14 @@ def run_checks(root: Path, args) -> int:
 
 
 def cmd_check(root: Path, args) -> int:
+    if args.allow_git:
+        if args.test:
+            raise ValueError(
+                "--test uses the released dependencies: not with --allow-git"
+            )
+        errors = run_checks(root, args, allow_git=True)
+        say("Ready (not for PyPI)" if not errors else f"{errors} problem(s)")
+        return 1 if errors else 0
     errors = run_checks(root, args)
     say("Ready to release" if not errors else f"{errors} problem(s): cannot release")
     return 1 if errors else 0
@@ -271,6 +295,12 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
 
     check = sub.add_parser("check", help="check that the project can be released")
+    check.add_argument(
+        "--allow-git",
+        action="store_true",
+        help="for projects that are not published on PyPI: accept unreleased git"
+        " commits, if they are on a branch or a tag of their remote",
+    )
     add_check_options(check)
     check.set_defaults(func=cmd_check)
 

@@ -28,6 +28,7 @@ version.
 uv-release-manager check
 uv-release-manager check --test pytest   # also test with the released deps
 uv-release-manager check --test pytest --uv-args "--all-extras --group test"
+uv-release-manager check --allow-git     # not published on PyPI (e.g. paper code)
 
 # Move git sources to releases: for each source, choose between the next
 # release containing the pinned commit and the latest one containing it
@@ -64,6 +65,36 @@ uv-release-manager gh-release 1.0.0 --dry-run
 Sources of development-only dependencies (`[dependency-groups]`) and index
 sources are ignored, since they are not part of the published metadata.
 
+### check --allow-git
+
+For projects that are not published on PyPI (e.g. the code of a paper), which
+can depend on unreleased commits: what matters is that others can install what
+is in `uv.lock`. The git sources do not have to be releases, and the lower
+bounds are not checked. With `--allow-git`, `check` instead fails if:
+
+- a git commit of `uv.lock` (all the packages, including those of dependency
+  groups and indirect dependencies) is not on a branch or a tag of its remote:
+  it was never pushed, or was removed, e.g. by a force push. `uv lock --check`
+  does not detect it, nor does `uv sync --locked` when the commit is in its
+  cache
+- a commit could not be checked (network or authentication problem)
+- a source is local: `path` sources, workspace members that are not in the git
+  repository, local packages of `uv.lock`, or no `uv.lock` at all
+- there are uncommitted changes, `uv.lock` is outdated, or `HEAD` is not pushed
+
+and warns (exit code 0) about:
+
+- commits that are not releases (with the first PyPI release containing the
+  commit, if any)
+- sources that follow a branch, which moves whenever `uv.lock` is updated: use
+  `rev`
+- uncommitted or unpushed changes in a local clone of a pinned library (same
+  repository name) inside the project folder (up to three levels, hidden
+  folders excluded)
+
+`gh-release` has no such option: what is published on PyPI must only depend on
+releases.
+
 ### update
 
 For each git source (or the ones given on the command line) that is not a
@@ -75,7 +106,7 @@ pointed to the release tag (or removed with `--drop-source`), the lower bounds
 are set to the release version, and `uv.lock` is updated. With `--all`, sources
 already at a release are moved to the latest release containing them.
 
-The tags containing a commit are found in tree-less clones of the
+The branches and tags containing a commit are found in tree-less clones of the
 dependencies, cached in `~/.cache/uv-release-manager`.
 
 ### gh-release
