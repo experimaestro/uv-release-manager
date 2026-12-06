@@ -1,9 +1,10 @@
 """Moving git sources to releases"""
 
 import pytest
-from conftest import commit, git
+from conftest import URL, commit, git, head
 
 from uv_release_manager.cli import main
+from uv_release_manager.update import mirror
 
 PYPROJECT = """\
 [project]
@@ -101,3 +102,32 @@ def test_released_source_unchanged(app, capsys):
     # Already at the latest release
     assert run(app, "--all", "--to", "latest") == 0
     assert "is release v0.3.0" in capsys.readouterr().out
+
+
+def test_mirror_deleted_tag(lib):
+    path = mirror(URL)
+    git(lib, "push", "-q", "origin", ":v0.1.0")
+    assert mirror(URL) == path
+    assert git(path, "tag") == ""
+
+
+def test_mirror_after_new_commits(lib):
+    """Fetching in a tree-less clone: the new commits refer to files that the
+    clone does not have, and that the remote does not send again"""
+    (lib / "sub").mkdir()
+    commit(lib, "feat: unchanged file", "sub/unchanged.txt")
+    git(lib, "push", "-q")
+    path = mirror(URL)
+    commit(lib, "feat: more")
+    git(lib, "push", "-q")
+    inode = path.stat().st_ino
+    assert mirror(URL) == path
+    assert path.stat().st_ino == inode  # fetched, not cloned again
+    assert git(path, "rev-parse", "main") == head(lib)
+
+
+def test_mirror_damaged(lib):
+    path = mirror(URL)
+    (path / "HEAD").unlink()
+    assert git(mirror(URL), "rev-parse", "main") == head(lib)
+    assert [p.name for p in path.parent.iterdir()] == [path.name]

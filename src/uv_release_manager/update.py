@@ -12,6 +12,7 @@ and only versions published on PyPI (and not pre-releases) are.
 
 import hashlib
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,14 +31,26 @@ def cache_dir() -> Path:
 
 def mirror(url: str) -> Path:
     """A bare, tree-less clone of ``url`` (cached, fetched on each call) to
-    find the tags containing a commit"""
+    find the branches and tags containing a commit"""
     path = cache_dir() / hashlib.sha1(url.encode()).hexdigest()[:16]
     if path.exists():
-        heads = "+refs/heads/*:refs/heads/*"
-        git("fetch", "--quiet", "--force", "--tags", "--prune", url, heads, cwd=path)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        git("clone", "--quiet", "--bare", "--filter=tree:0", url, str(path))
+        # From origin, not from the URL: git only accepts that the objects of a
+        # partial clone are missing for the remote it was cloned from. Explicit
+        # refs/tags: --prune does not remove the tags fetched with --tags
+        refs = [f"+refs/{kind}/*:refs/{kind}/*" for kind in ("heads", "tags")]
+        try:
+            git("fetch", "--quiet", "--prune", "origin", *refs, cwd=path)
+            return path
+        except GitError:
+            pass  # e.g. damaged by a former version: clone again
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        new = Path(tmp) / "new"
+        git("clone", "--quiet", "--bare", "--filter=tree:0", url, str(new))
+        if path.exists():
+            path.rename(Path(tmp) / "old")
+        new.rename(path)
     return path
 
 

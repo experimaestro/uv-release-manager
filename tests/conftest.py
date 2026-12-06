@@ -71,3 +71,32 @@ def index(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     return fake
+
+
+URL = "https://git.example.com/org/lib"
+
+
+def head(path: Path) -> str:
+    return git(path, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def lib(make_repo, tmp_path):
+    """A working copy of ``URL`` (a local bare repository, through insteadOf)"""
+    bare = tmp_path / "remotes" / "org" / "lib"
+    bare.parent.mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(bare, "config", "uploadpack.allowFilter", "true")
+    git(bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+    base = f"file://{tmp_path / 'remotes'}/"
+    for prefix in ("https://git.example.com/", "ssh://git@git.example.com/"):
+        key = f"url.{base}.insteadOf"
+        git(tmp_path, "config", "--global", "--add", key, prefix)
+
+    lib = make_repo("lib")
+    commit(lib, "feat: one")
+    git(lib, "tag", "v0.1.0")
+    commit(lib, "feat: pinned")
+    git(lib, "remote", "add", "origin", URL)
+    git(lib, "push", "-q", "-u", "origin", "main", "--tags")
+    return lib
