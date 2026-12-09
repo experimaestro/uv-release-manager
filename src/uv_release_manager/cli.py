@@ -10,7 +10,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from . import repo
+from . import color, repo
 from .git import GitError, git, tag_version
 from . import update
 from .pinned import ERROR, WARNING, check_pinned
@@ -19,7 +19,15 @@ from .sources import Project, bump, check_sources
 
 
 def say(*parts: str):
+    """Prints a line (the status symbol that starts it, if any, in color)"""
+    if parts:
+        parts = (color.symbol(parts[0]), *parts[1:])
     sys.stdout.write(" ".join(parts) + "\n")
+
+
+def conclude(ok: bool, message: str):
+    """The final line of a check"""
+    say(color.style(message, "bold", "green" if ok else "red"))
 
 
 def report_sources(statuses) -> int:
@@ -100,10 +108,15 @@ def cmd_check(root: Path, args) -> int:
                 "--test uses the released dependencies: not with --allow-git"
             )
         errors = run_checks(root, args, allow_git=True)
-        say("Ready (not for PyPI)" if not errors else f"{errors} problem(s)")
+        conclude(
+            not errors, "Ready (not for PyPI)" if not errors else f"{errors} problem(s)"
+        )
         return 1 if errors else 0
     errors = run_checks(root, args)
-    say("Ready to release" if not errors else f"{errors} problem(s): cannot release")
+    conclude(
+        not errors,
+        "Ready to release" if not errors else f"{errors} problem(s): cannot release",
+    )
     return 1 if errors else 0
 
 
@@ -155,8 +168,8 @@ def choose(c: "update.Candidates", to: str | None) -> tuple | None:
         raise RuntimeError("not interactive: use --to next or --to latest")
 
     for key, (label, (_, tag)) in options.items():
-        say(f"  [{key}] {label}: {tag}")
-    say("  [s] skip")
+        say(f"  [{color.style(key, 'bold')}] {label}: {color.style(tag, 'cyan')}")
+    say(f"  [{color.style('s', 'bold')}] skip")
     default = next(iter(options))
     while True:
         answer = input(f"  Choice [{default}]: ").strip().lower() or default
@@ -238,10 +251,14 @@ def cmd_gh_release(root: Path, args) -> int:
     if repo.tag_exists(root, tag):
         say("✗", f"tag {tag} already exists")
         return 1
-    say("Release", tag, "(from the commit log)" if not args.version else "")
+    say(
+        "Release",
+        color.style(tag, "bold", "cyan"),
+        "(from the commit log)" if not args.version else "",
+    )
 
     if errors := run_checks(root, args):
-        say(f"{errors} problem(s): not releasing")
+        conclude(False, f"{errors} problem(s): not releasing")
         return 1
 
     commit = repo.head(root)
@@ -249,7 +266,10 @@ def cmd_gh_release(root: Path, args) -> int:
     command = ["gh", "release", "create", tag, "--target", commit, "--title", tag]
     say("\n" + (notes.strip() or "(no release notes)") + "\n")
     if args.dry_run:
-        say("Dry run:", shlex.join([*command, "--notes-file", "<notes>"]))
+        say(
+            color.style("Dry run:", "yellow"),
+            shlex.join([*command, "--notes-file", "<notes>"]),
+        )
         return 0
     if not args.yes:
         answer = input(f"Create the GitHub release {tag} at {commit[:12]}? [y/N] ")
@@ -291,6 +311,12 @@ def main(argv=None):
     )
     parser.add_argument(
         "-C", dest="root", type=Path, default=Path("."), help="project directory"
+    )
+    parser.add_argument(
+        "--color",
+        choices=["auto", "always", "never"],
+        default="auto",
+        help="colored output (auto: on a terminal, unless NO_COLOR is set)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -355,6 +381,7 @@ def main(argv=None):
     release.set_defaults(func=cmd_gh_release)
 
     args = parser.parse_args(argv)
+    color.mode = args.color
     try:
         return args.func(args.root.resolve(), args)
     except (GitError, PackageIndexError, RuntimeError, ValueError) as e:

@@ -18,6 +18,9 @@ def git_identity(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "author@example.com")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Plain output (unless a test asks for colors)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setattr("uv_release_manager.color.mode", "auto")
 
 
 def git(cwd: Path, *args: str) -> str:

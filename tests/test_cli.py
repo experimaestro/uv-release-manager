@@ -107,3 +107,19 @@ def test_normalize_tag(make_repo):
     assert normalize_tag("1.2.0", repo) == "v1.2.0"  # no tag yet: v prefix
     git(repo, "tag", "0.1.0")
     assert normalize_tag("v1.2.0", repo) == "1.2.0"  # as the existing tags
+
+
+def test_color(app, capsys, monkeypatch):
+    run(app, "--color", "never", "check")
+    assert "\033[" not in capsys.readouterr().out
+    run(app, "--color", "always", "check")
+    out = capsys.readouterr().out
+    assert "\033[1;31m✗\033[0m lib:" in out
+    assert "\033[1;31m1 problem(s): cannot release\033[0m" in out
+
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    run(app, "check")
+    assert "\033[1;31m✗" in capsys.readouterr().out
+    monkeypatch.setenv("NO_COLOR", "1")
+    run(app, "check")
+    assert "\033[" not in capsys.readouterr().out
