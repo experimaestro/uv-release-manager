@@ -47,6 +47,7 @@ SYMBOLS = {
     "!": ("bold", "yellow"),
     "?": ("bold", "cyan"),
     "↑": ("bold", "blue"),
+    "→": ("bold", "blue"),
 }
 
 

@@ -1,4 +1,5 @@
-"""Command line: ``uv-release-manager check | bump | update | gh-release``"""
+"""Command line: ``uv-release-manager check | bump | update | update-ref |
+gh-release``"""
 
 import argparse
 import os
@@ -8,11 +9,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import color, repo
 from .git import GitError, git, tag_version
-from . import update
+from . import revisions, update
 from .pinned import ERROR, WARNING, check_pinned
 from .pypi import PackageIndexError
 from .sources import Project, bump, check_sources
@@ -216,6 +218,82 @@ def cmd_update(root: Path, args) -> int:
     return 0
 
 
+def show_commits(commits, pinned: str, target: str | None):
+    for c in commits:
+        if c.sha == pinned:
+            mark = color.style("●", "green")
+        elif c.sha == target:
+            mark = color.style("→", "bold", "blue")
+        else:
+            mark = " "
+        refs = color.style(f" ({', '.join(c.refs)})", "cyan") if c.refs else ""
+        say(
+            f"  {mark} {color.style(c.sha[:12], 'yellow')}"
+            f" {color.style(c.date, 'dim')} {c.subject}{refs}"
+        )
+    if pinned not in (c.sha for c in commits):
+        say(
+            f"  {color.style('●', 'green')} {color.style(pinned[:12], 'yellow')}"
+            " (pinned, not in the range)"
+        )
+
+
+def cmd_update_ref(root: Path, args) -> int:
+    project = Project(root / "pyproject.toml")
+    locked = update.locked(project)
+    sources = [
+        (name, source)
+        for name, source, _ in update.git_sources(project)
+        if not args.packages or name in args.packages
+    ]
+    if unknown := set(args.packages) - {name for name, _ in sources}:
+        raise ValueError(f"no git source for {', '.join(sorted(unknown))}")
+    if args.ref and len(sources) != 1:
+        raise ValueError("--ref: give the (single) source to move")
+
+    errors, changed = 0, False
+    for name, source in sources:
+        source = dict(source)
+        try:
+            clone = update.mirror(source["git"])
+            pinned = revisions.pinned(clone, name, source, locked)
+            tip = revisions.tip(source)
+            target = revisions.resolve(clone, args.ref or tip)
+            commits = revisions.log(clone, args.range, tip)
+            count = revisions.behind(clone, pinned, tip)
+        except GitError as e:
+            say("✗", f"{name}: {e}")
+            errors += 1
+            continue
+
+        branch = source.get("branch") or "the default branch"
+        lag = f"{count} commit(s) behind {branch}" if count else f"on {branch}"
+        say(
+            "✓" if not count else "?",
+            f"{color.style(name, 'bold')}: {pinned[:12]}"
+            f" ({'uv.lock' if canonicalize_name(name) in locked else 'remote'}),"
+            f" {lag}",
+        )
+        if not args.apply:
+            show_commits(commits, pinned, target)
+        if target == pinned and not args.ref:
+            continue
+        if args.apply:
+            if revisions.set_rev(project, name, target):
+                say("↑", f"{name}: rev {pinned[:12]} -> {target[:12]}")
+                changed = True
+            else:
+                say("✓", f"{name}: already at {target[:12]}")
+        else:
+            say("→", f"{name}: would move to {target[:12]} (--apply)")
+
+    if changed:
+        project.save()
+        if (root / "uv.lock").exists():
+            subprocess.run(["uv", "lock"], cwd=root, check=True)
+    return 1 if errors else 0
+
+
 def next_version(root: Path) -> str:
     """Next version tag from the conventional commits (git-cliff)"""
     tags = git("tag", "--list", cwd=root).split()
@@ -304,6 +382,17 @@ def add_check_options(parser):
     )
 
 
+def range_values(argv: list[str]) -> list[str]:
+    """``--range -5..`` -> ``--range=-5..`` (argparse takes -5.. for an
+    option)"""
+    argv = list(argv)
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "--range":
+            argv[i : i + 2] = [f"--range={argv[i + 1]}"]
+            break
+    return argv
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="uv-release-manager",
@@ -365,6 +454,34 @@ def main(argv=None):
     update_parser.add_argument("--dry-run", action="store_true")
     update_parser.set_defaults(func=cmd_update)
 
+    update_ref = sub.add_parser(
+        "update-ref",
+        help="show the recent commits of git sources, and move them to another"
+        " commit (--apply)",
+    )
+    update_ref.add_argument(
+        "packages", nargs="*", help="sources to show or move (default: all)"
+    )
+    update_ref.add_argument(
+        "--range",
+        default=revisions.DEFAULT_RANGE,
+        metavar="START..END",
+        help="commits to show: START is -N (the last N commits), a date"
+        " (YYYY-MM-DD, since then) or a revision; END is a date or a"
+        f" revision (default {revisions.DEFAULT_RANGE}, the last 10 commits)",
+    )
+    update_ref.add_argument(
+        "--ref",
+        help="commit, tag or branch to move to (default: the tip of the branch"
+        " the source follows)",
+    )
+    update_ref.add_argument(
+        "--apply",
+        action="store_true",
+        help="point the source to the commit (rev = ...) and update uv.lock",
+    )
+    update_ref.set_defaults(func=cmd_update_ref)
+
     release = sub.add_parser(
         "gh-release",
         help="check, then create a GitHub release (which triggers the publish"
@@ -380,7 +497,7 @@ def main(argv=None):
     add_check_options(release)
     release.set_defaults(func=cmd_gh_release)
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(range_values(sys.argv[1:] if argv is None else argv))
     color.mode = args.color
     try:
         return args.func(args.root.resolve(), args)

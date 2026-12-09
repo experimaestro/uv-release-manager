@@ -36,6 +36,14 @@ uv-release-manager update
 uv-release-manager update --to next      # without asking
 uv-release-manager update --drop-source  # remove the source (use PyPI)
 
+# Show the recent commits of the git sources, then move them to another
+# commit (rev = ...) and update uv.lock
+uv-release-manager update-ref                     # the last 10 commits
+uv-release-manager update-ref lib --range -5..    # the last 5 commits
+uv-release-manager update-ref --range 2021-10-05..  # since 2021-10-05
+uv-release-manager update-ref --apply             # to the tip of the branch
+uv-release-manager update-ref lib --ref v0.3.0 --apply
+
 # Set the lower bounds to the released versions of the git sources
 uv-release-manager bump
 
@@ -109,12 +117,32 @@ already at a release are moved to the latest release containing them.
 The branches and tags containing a commit are found in tree-less clones of the
 dependencies, cached in `~/.cache/uv-release-manager`.
 
+### update-ref
+
+`update-ref` lists the commits of each git source (or the ones given on the
+command line), from the branch the source follows (the default branch
+otherwise), with their date, branches and tags; the pinned commit (from
+`uv.lock`, or the one the source points to) is marked with `●`, the one it
+would move to with `→`. `--range START..END` selects the commits: START is
+`-N` (the last N commits), a date (`YYYY-MM-DD`, since then) or a revision
+(commits after it); END is a date (until then, included) or a revision.
+
+With `--apply`, the source is pointed to the commit (`rev = "<sha>"`, replacing
+`branch` or `tag`) and `uv.lock` is updated. The commit is the tip of the
+branch, or `--ref` (a commit, tag or branch; one source only).
+
 ### gh-release
 
 `gh-release` uses [git-cliff](https://git-cliff.org) to compute the next
 version (`--bumped-version`; v0.1.0 for the first release) and the release
 notes, then runs `gh release create <tag> --target <HEAD>`. The publish
 workflow (triggered by the release) builds and uploads the package.
+
+## Colors
+
+The output is colored on a terminal; `--color always|never` (before the
+command) overrides it, as do the `NO_COLOR` and `FORCE_COLOR` environment
+variables.
 
 ## Release
 
