@@ -123,3 +123,15 @@ def test_color(app, capsys, monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")
     run(app, "check")
     assert "\033[" not in capsys.readouterr().out
+
+
+def test_gh_release_fetches_tags(app, tmp_path, capsys):
+    """A release tag created on the remote (gh release) is fetched first"""
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(tmp_path / "remote.git"), str(other))
+    git(other, "tag", "v0.2.0", "origin/main")
+    git(other, "push", "-q", "origin", "v0.2.0")
+    commit(app, "feat: more")
+    git(app, "push", "-q")
+    run(app, "gh-release", "--dry-run")
+    assert "Release v0.3.0" in capsys.readouterr().out

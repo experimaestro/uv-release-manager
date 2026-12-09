@@ -436,6 +436,11 @@ def release_notes(root: Path, tag: str) -> str:
 
 
 def cmd_gh_release(root: Path, args) -> int:
+    if args.version:
+        normalize_tag(args.version, root)  # not a version: fail first
+    if not args.no_fetch:
+        # The tags of the former releases were created on GitHub (gh release)
+        repo.fetch_tags(root)
     tag = normalize_tag(args.version or next_version(root), root)
     if repo.tag_exists(root, tag):
         say("✗", f"tag {tag} already exists")

@@ -85,3 +85,9 @@ def tag_exists(root: Path, tag: str) -> bool:
     except GitError:
         return False
     return bool(remote)
+
+
+def fetch_tags(root: Path):
+    """Fetches the tags of origin (if there is one)"""
+    if "origin" in git("remote", cwd=root).split():
+        git("fetch", "--quiet", "--tags", "origin", cwd=root)
