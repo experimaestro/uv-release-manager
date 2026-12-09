@@ -1,4 +1,4 @@
-"""Command line: ``uv-release-manager check | bump | update | update-ref |
+"""Command line: ``uv-release-manager check | list | bump | update |
 gh-release``"""
 
 import argparse
@@ -84,10 +84,14 @@ def run_checks(root: Path, args, allow_git: bool = False) -> int:
     :param allow_git: accept git sources that are not releases
     """
     project = Project(root / "pyproject.toml")
+    if packages := getattr(args, "packages", None):
+        select_sources(project, packages)  # unknown packages: fail first
     if allow_git:
         errors = report_pinned(check_pinned(project))
     else:
         errors = report_sources(check_sources(project))
+    if packages:
+        report_details(project, packages)
     checks = [repo.clean_tree(root), repo.lock_up_to_date(root)]
     if not args.no_push_check:
         checks.append(repo.pushed(root, fetch=not args.no_fetch))
@@ -154,144 +158,251 @@ def cliff(root: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def choose(c: "update.Candidates", to: str | None) -> tuple | None:
-    """The release to move the source to (asks the user if ``to`` is None)"""
+#: --to values that are not revisions
+TO_CHOICES = ("next", "latest", "tip")
+
+
+def ask_revision(clone: Path) -> str | None:
+    while True:
+        answer = input("  Revision (commit, tag or branch, empty to skip): ").strip()
+        if not answer:
+            return None
+        try:
+            return revisions.resolve(clone, answer)
+        except GitError as e:
+            say("✗", str(e))
+
+
+def choose(c: "update.Candidates", clone: Path, tip: str, to: str | None, branch):
+    """Where to move the source: ``("release", (version, tag))``,
+    ``("commit", sha)``, or None (asks the user if ``to`` is None)"""
     options = {}
     if c.next is not None:
-        options["n"] = ("next release containing it", c.next)
+        options["n"] = ("next release containing it", ("release", c.next))
     if c.latest is not None and c.latest != c.next:
-        options["l"] = ("latest release containing it", c.latest)
-    if not options:
-        say("✗", f"{c.name}: no release on PyPI contains {c.commit[:12]} yet")
-        return None
-    if to is not None:
-        return c.next if to == "next" else c.latest
-    if not sys.stdin.isatty():
-        raise RuntimeError("not interactive: use --to next or --to latest")
+        options["l"] = ("latest release containing it", ("release", c.latest))
+    if (head := revisions.resolve(clone, tip)) != c.commit:
+        options["t"] = (f"tip of {branch}", ("commit", head))
 
-    for key, (label, (_, tag)) in options.items():
-        say(f"  [{color.style(key, 'bold')}] {label}: {color.style(tag, 'cyan')}")
+    if to in ("next", "latest"):
+        release = c.next if to == "next" else c.latest
+        if release is None:
+            say("✗", f"{c.name}: no release on PyPI contains {c.commit[:12]} yet")
+            return None
+        return "release", release
+    if to == "tip":
+        return "commit", head
+    if to is not None:
+        return "commit", revisions.resolve(clone, to)
+    if not sys.stdin.isatty():
+        return None
+
+    for key, (label, (kind, value)) in options.items():
+        target = value[1] if kind == "release" else value[:12]
+        say(f"  [{color.style(key, 'bold')}] {label}: {color.style(target, 'cyan')}")
+    say(f"  [{color.style('r', 'bold')}] another revision")
     say(f"  [{color.style('s', 'bold')}] skip")
-    default = next(iter(options))
+    default = next(iter(options), "s")
     while True:
         answer = input(f"  Choice [{default}]: ").strip().lower() or default
         if answer == "s":
             return None
+        if answer == "r":
+            commit = ask_revision(clone)
+            return ("commit", commit) if commit else None
         if answer in options:
             return options[answer][1]
+
+
+def move(project, name, deps, target, c, clone, drop: bool) -> list[str]:
+    """Points the source to the target; returns the changes"""
+    kind, value = target
+    if kind == "commit" and (release := update.release_at(clone, value, c.published)):
+        kind, value = "release", release  # a release: tag and lower bounds
+    if kind == "release":
+        return update.set_release(project, name, deps, value, drop)
+    if revisions.set_rev(project, name, value):
+        return [f"{name}: source -> rev {value[:12]}"]
+    return []
 
 
 def cmd_update(root: Path, args) -> int:
     project = Project(root / "pyproject.toml")
     locked = update.locked(project)
-    changes = []
-    for name, source, deps in update.git_sources(project):
-        if args.packages and name not in args.packages:
-            continue
-        try:
-            c = update.candidates(name, dict(source), locked.get(name))
-        except (GitError, PackageIndexError) as e:
-            say("✗", str(e))
-            continue
-        at = f"{c.commit[:12]} ({'uv.lock' if name in locked else 'remote'})"
-        if c.current is not None and (
-            not args.all or c.latest is None or c.latest <= c.current
-        ):
-            say("✓", f"{name}: {at} is release {c.current[1]}")
-            continue
-        state = (
-            f"is release {c.current[1]}" if c.current else "is not a released version"
-        )
-        say("?", f"{name}: {at} {state}")
-        if (release := choose(c, args.to)) is None:
-            continue
-        for change in update.set_release(
-            project, name, deps, release, args.drop_source
-        ):
-            say("↑", change)
-            changes.append(change)
+    named = {canonicalize_name(p) for p in args.packages}
+    sources = select_sources(project, args.packages)
+    if args.to not in (None, *TO_CHOICES) and len(sources) != 1:
+        raise ValueError(f"--to {args.to}: give the (single) source to move")
+    deps = project.dependencies()
 
+    changes, errors, pending = [], 0, False
+    for name, source in sources:
+        try:
+            clone = update.mirror(source["git"])
+            pinned, tip, _ = source_header(name, source, locked, clone)
+            c = update.candidates(name, clone, pinned)
+            if c.current is not None:
+                say("✓", f"{name}: {pinned[:12]} is release {c.current[1]}")
+                if not (args.all or canonicalize_name(name) in named):
+                    continue
+            if args.range:
+                commits = revisions.log(clone, args.range, tip)
+            else:
+                commits = revisions.context(clone, pinned, tip)
+            branch = source.get("branch") or "the default branch"
+            show_commits(commits, pinned, branch=branch)
+            target = choose(c, clone, tip, args.to, branch)
+        except (GitError, PackageIndexError) as e:
+            say("✗", f"{name}: {e}")
+            errors += 1
+            continue
+        if target is None:
+            pending = pending or (args.to is None and not sys.stdin.isatty())
+            continue
+        found = move(
+            project,
+            name,
+            deps[canonicalize_name(name)],
+            target,
+            c,
+            clone,
+            args.drop_source,
+        )
+        for change in found or [f"{name}: unchanged"]:
+            say("↑" if found else "✓", change)
+        changes += found
+
+    if pending:
+        say("→", "not interactive: choose with --to next|latest|tip|REVISION")
     if changes and not args.dry_run:
         project.save()
         if (root / "uv.lock").exists():
             subprocess.run(["uv", "lock"], cwd=root, check=True)
-    return 0
+    return 1 if errors else 0
 
 
-def show_commits(commits, pinned: str, target: str | None):
+def show_commits(commits, pinned: str, branch=""):
+    """Commits (and gaps) of a source, marking the pinned one"""
     for c in commits:
-        if c.sha == pinned:
-            mark = color.style("●", "green")
-        elif c.sha == target:
-            mark = color.style("→", "bold", "blue")
-        else:
-            mark = " "
+        if isinstance(c, revisions.Gap):
+            text = (
+                f"{c.count} more commit(s)"
+                if c.count is not None
+                else f"the pinned commit is not on {branch}"
+            )
+            say(f"  {color.style('⋮', 'dim')} {color.style(text, 'dim')}")
+            continue
+        mark = color.style("●", "green") if c.sha == pinned else " "
         refs = color.style(f" ({', '.join(c.refs)})", "cyan") if c.refs else ""
         say(
             f"  {mark} {color.style(c.sha[:12], 'yellow')}"
             f" {color.style(c.date, 'dim')} {c.subject}{refs}"
         )
-    if pinned not in (c.sha for c in commits):
+    if pinned not in (getattr(c, "sha", None) for c in commits):
         say(
             f"  {color.style('●', 'green')} {color.style(pinned[:12], 'yellow')}"
             " (pinned, not in the range)"
         )
 
 
-def cmd_update_ref(root: Path, args) -> int:
-    project = Project(root / "pyproject.toml")
-    locked = update.locked(project)
+def select_sources(project: Project, packages: list[str]) -> list[tuple[str, dict]]:
+    """The git sources of the given packages (all if none is given)"""
+    wanted = {canonicalize_name(p) for p in packages}
     sources = [
-        (name, source)
+        (name, dict(source))
         for name, source, _ in update.git_sources(project)
-        if not args.packages or name in args.packages
+        if not wanted or canonicalize_name(name) in wanted
     ]
-    if unknown := set(args.packages) - {name for name, _ in sources}:
-        raise ValueError(f"no git source for {', '.join(sorted(unknown))}")
-    if args.ref and len(sources) != 1:
-        raise ValueError("--ref: give the (single) source to move")
+    found = {canonicalize_name(name) for name, _ in sources}
+    if unknown := [p for p in packages if canonicalize_name(p) not in found]:
+        raise ValueError(f"no git source for {', '.join(unknown)}")
+    return sources
 
-    errors, changed = 0, False
-    for name, source in sources:
-        source = dict(source)
+
+def source_header(name: str, source: dict, locked: dict, clone: Path):
+    """Prints where the pinned commit of a source stands; returns the
+    pinned commit, the followed branch (tip) and the number of commits behind"""
+    pinned = revisions.pinned(clone, name, source, locked)
+    tip = revisions.tip(source)
+    count = revisions.behind(clone, pinned, tip)
+    branch = source.get("branch") or "the default branch"
+    lag = f"{count} commit(s) behind {branch}" if count else f"on {branch}"
+    say(
+        "✓" if not count else "?",
+        f"{color.style(name, 'bold')}: {pinned[:12]}"
+        f" ({'uv.lock' if canonicalize_name(name) in locked else 'remote'}),"
+        f" {lag}",
+    )
+    return pinned, tip, count
+
+
+def report_details(project: Project, packages: list[str]):
+    """Where the pinned commits of the sources stand on their branch"""
+    locked = update.locked(project)
+    for name, source in select_sources(project, packages):
         try:
             clone = update.mirror(source["git"])
-            pinned = revisions.pinned(clone, name, source, locked)
-            tip = revisions.tip(source)
-            target = revisions.resolve(clone, args.ref or tip)
-            commits = revisions.log(clone, args.range, tip)
-            count = revisions.behind(clone, pinned, tip)
+            pinned, tip, _ = source_header(name, source, locked, clone)
+            commits = revisions.context(clone, pinned, tip)
         except GitError as e:
-            say("✗", f"{name}: {e}")
-            errors += 1
+            say(WARNING, f"{name}: no details: {e}")
             continue
-
         branch = source.get("branch") or "the default branch"
-        lag = f"{count} commit(s) behind {branch}" if count else f"on {branch}"
-        say(
-            "✓" if not count else "?",
-            f"{color.style(name, 'bold')}: {pinned[:12]}"
-            f" ({'uv.lock' if canonicalize_name(name) in locked else 'remote'}),"
-            f" {lag}",
-        )
-        if not args.apply:
-            show_commits(commits, pinned, target)
-        if target == pinned and not args.ref:
-            continue
-        if args.apply:
-            if revisions.set_rev(project, name, target):
-                say("↑", f"{name}: rev {pinned[:12]} -> {target[:12]}")
-                changed = True
-            else:
-                say("✓", f"{name}: already at {target[:12]}")
-        else:
-            say("→", f"{name}: would move to {target[:12]} (--apply)")
+        show_commits(commits, pinned, branch=branch)
 
-    if changed:
-        project.save()
-        if (root / "uv.lock").exists():
-            subprocess.run(["uv", "lock"], cwd=root, check=True)
-    return 1 if errors else 0
+
+def describe_ref(source: dict) -> str:
+    """What a git source points to"""
+    for key in ("rev", "tag", "branch"):
+        if key in source:
+            value = source[key]
+            return f"{key} {value[:12] if key == 'rev' else value}"
+    return "default branch"
+
+
+def cmd_list(root: Path, args) -> int:
+    project = Project(root / "pyproject.toml")
+    locked = update.locked(project)
+    published = project.dependencies()
+    found = False
+    for name, source in project.sources.items():
+        if isinstance(source, list) or "git" not in source:
+            continue
+        found = True
+        source = dict(source)
+        cname = canonicalize_name(name)
+        parts = [describe_ref(source)]
+        if commit := locked.get(cname):
+            parts.append(f"uv.lock {commit[:12]}")
+        if cname not in published:
+            parts.append(color.style("development only", "dim"))
+        if not args.no_fetch:
+            try:
+                clone = update.mirror(source["git"])
+                pinned = revisions.pinned(clone, name, source, locked)
+                count = revisions.behind(clone, pinned, revisions.tip(source))
+                tags = git("tag", "--points-at", pinned, cwd=clone).split()
+            except GitError as e:
+                parts.append(color.style(f"cannot be checked ({e})", "red"))
+            else:
+                releases = [
+                    t
+                    for t in tags
+                    if tag_version(t) is not None and t != source.get("tag")
+                ]
+                if releases:
+                    parts.append(color.style(f"release {', '.join(releases)}", "cyan"))
+                branch = source.get("branch") or "the default branch"
+                parts.append(
+                    color.style(f"{count} commit(s) behind {branch}", "yellow")
+                    if count
+                    else f"on {branch}"
+                )
+        say(f"{color.style(name, 'bold')}: {', '.join(parts)}")
+        say(f"  {color.style(source['git'], 'dim')}")
+    if not found:
+        say("✓", "no git source")
+    return 0
 
 
 def next_version(root: Path) -> str:
@@ -416,8 +527,26 @@ def main(argv=None):
         help="for projects that are not published on PyPI: accept unreleased git"
         " commits, if they are on a branch or a tag of their remote",
     )
+    check.add_argument(
+        "packages",
+        nargs="*",
+        help="git sources to detail: where their pinned commit stands on their"
+        " branch (the last commits)",
+    )
     add_check_options(check)
     check.set_defaults(func=cmd_check)
+
+    list_parser = sub.add_parser(
+        "list",
+        help="list the git sources: what they point to, and where it stands on"
+        " their branch",
+    )
+    list_parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="do not fetch the sources (no release tags or commits behind)",
+    )
+    list_parser.set_defaults(func=cmd_list)
 
     bump_parser = sub.add_parser(
         "bump",
@@ -429,58 +558,41 @@ def main(argv=None):
 
     update_parser = sub.add_parser(
         "update",
-        help="move git sources to releases (the next or the latest release"
-        " containing the pinned commit)",
+        help="show where the git sources stand, and move them to a release (the"
+        " next or the latest containing the pinned commit) or another commit",
     )
     update_parser.add_argument(
-        "packages", nargs="*", help="sources to update (default: all)"
+        "packages",
+        nargs="*",
+        help="sources to update (default: all those that are not a release)",
     )
     update_parser.add_argument(
         "--to",
-        choices=["next", "latest"],
-        help="do not ask: the next or the latest release containing the commit",
+        metavar="TARGET",
+        help="do not ask: next or latest (release containing the commit), tip"
+        " (of the branch the source follows), or a revision (commit, tag or"
+        " branch; one source only)",
+    )
+    update_parser.add_argument(
+        "--range",
+        metavar="START..END",
+        help="commits to show (default: the last ones, and the pinned one):"
+        " START is -N (the last N commits), a date (YYYY-MM-DD, since then) or a"
+        " revision; END is a date or a revision",
     )
     update_parser.add_argument(
         "--all",
         action="store_true",
-        help="also propose the latest release for sources already at a release",
+        help="also the sources already at a release",
     )
     update_parser.add_argument(
         "--drop-source",
         action="store_true",
-        help="remove the git source (the release is on PyPI) instead of pointing"
-        " it to the release tag",
+        help="for a release: remove the git source (the release is on PyPI)"
+        " instead of pointing it to the release tag",
     )
     update_parser.add_argument("--dry-run", action="store_true")
     update_parser.set_defaults(func=cmd_update)
-
-    update_ref = sub.add_parser(
-        "update-ref",
-        help="show the recent commits of git sources, and move them to another"
-        " commit (--apply)",
-    )
-    update_ref.add_argument(
-        "packages", nargs="*", help="sources to show or move (default: all)"
-    )
-    update_ref.add_argument(
-        "--range",
-        default=revisions.DEFAULT_RANGE,
-        metavar="START..END",
-        help="commits to show: START is -N (the last N commits), a date"
-        " (YYYY-MM-DD, since then) or a revision; END is a date or a"
-        f" revision (default {revisions.DEFAULT_RANGE}, the last 10 commits)",
-    )
-    update_ref.add_argument(
-        "--ref",
-        help="commit, tag or branch to move to (default: the tip of the branch"
-        " the source follows)",
-    )
-    update_ref.add_argument(
-        "--apply",
-        action="store_true",
-        help="point the source to the commit (rev = ...) and update uv.lock",
-    )
-    update_ref.set_defaults(func=cmd_update_ref)
 
     release = sub.add_parser(
         "gh-release",

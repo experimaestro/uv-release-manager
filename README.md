@@ -29,20 +29,21 @@ uv-release-manager check
 uv-release-manager check --test pytest   # also test with the released deps
 uv-release-manager check --test pytest --uv-args "--all-extras --group test"
 uv-release-manager check --allow-git     # not published on PyPI (e.g. paper code)
+uv-release-manager check mylib           # also where mylib stands on its branch
 
-# Move git sources to releases: for each source, choose between the next
-# release containing the pinned commit and the latest one containing it
+# The git sources: what they point to, release, commits behind their branch
+uv-release-manager list
+
+# Move git sources: for each source, see where it stands (the last commits of
+# its branch), then choose the next or the latest release containing the
+# pinned commit, the tip of the branch, or another revision
 uv-release-manager update
 uv-release-manager update --to next      # without asking
+uv-release-manager update --to tip       # the last commit (rev = ...)
+uv-release-manager update mylib --to 4f2a9c1
+uv-release-manager update mylib --range -20..        # show the last 20 commits
+uv-release-manager update mylib --range 2021-10-05..  # or since 2021-10-05
 uv-release-manager update --drop-source  # remove the source (use PyPI)
-
-# Show the recent commits of the git sources, then move them to another
-# commit (rev = ...) and update uv.lock
-uv-release-manager update-ref                     # the last 10 commits
-uv-release-manager update-ref lib --range -5..    # the last 5 commits
-uv-release-manager update-ref --range 2021-10-05..  # since 2021-10-05
-uv-release-manager update-ref --apply             # to the tip of the branch
-uv-release-manager update-ref lib --ref v0.3.0 --apply
 
 # Set the lower bounds to the released versions of the git sources
 uv-release-manager bump
@@ -72,6 +73,10 @@ uv-release-manager gh-release 1.0.0 --dry-run
 
 Sources of development-only dependencies (`[dependency-groups]`) and index
 sources are ignored, since they are not part of the published metadata.
+
+With package names (`check mylib`), `check` also shows where their pinned
+commit stands: the last commits of the branch the source follows, then (`⋮`)
+the number of commits in between and the pinned commit (`●`).
 
 ### check --allow-git
 
@@ -103,33 +108,38 @@ and warns (exit code 0) about:
 `gh-release` has no such option: what is published on PyPI must only depend on
 releases.
 
+### list
+
+`list` shows all the git sources (development-only ones included): what they
+point to (`rev`, `tag` or `branch`), the commit of `uv.lock`, the release tags
+of the pinned commit and how many commits it is behind its branch
+(`--no-fetch`: without the last two).
+
 ### update
 
-For each git source (or the ones given on the command line) that is not a
-release, `update` proposes the *next* release (the first release whose tag
-contains the pinned commit) and the *latest* release containing it. Older
-releases are never proposed, since they would drop what the commit brings;
-only non pre-release versions published on PyPI are. The source is then
-pointed to the release tag (or removed with `--drop-source`), the lower bounds
-are set to the release version, and `uv.lock` is updated. With `--all`, sources
-already at a release are moved to the latest release containing them.
+For each git source that is not a release (or the ones given on the command
+line, or all with `--all`), `update` shows where the pinned commit stands on
+the branch the source follows (as `check mylib`, or the commits of `--range`),
+then proposes:
+
+- the *next* release (the first release whose tag contains the pinned commit)
+  and the *latest* release containing it. Older releases are never proposed,
+  since they would drop what the commit brings; only non pre-release versions
+  published on PyPI are. The source is pointed to the release tag (or removed
+  with `--drop-source`) and the lower bounds are set to the release version
+- the tip of the branch, or another revision (commit, tag or branch): the
+  source is pointed to the commit (`rev = "<sha>"`, replacing `branch` or
+  `tag`), or to the release if the commit is one
+
+and `uv.lock` is updated. `--to next|latest|tip|REVISION` chooses without
+asking; when not interactive, `update` only shows where the sources stand.
+
+`--range START..END` selects the commits to show: START is `-N` (the last N
+commits), a date (`YYYY-MM-DD`, since then) or a revision (commits after it);
+END is a date (until then, included) or a revision.
 
 The branches and tags containing a commit are found in tree-less clones of the
 dependencies, cached in `~/.cache/uv-release-manager`.
-
-### update-ref
-
-`update-ref` lists the commits of each git source (or the ones given on the
-command line), from the branch the source follows (the default branch
-otherwise), with their date, branches and tags; the pinned commit (from
-`uv.lock`, or the one the source points to) is marked with `●`, the one it
-would move to with `→`. `--range START..END` selects the commits: START is
-`-N` (the last N commits), a date (`YYYY-MM-DD`, since then) or a revision
-(commits after it); END is a date (until then, included) or a revision.
-
-With `--apply`, the source is pointed to the commit (`rev = "<sha>"`, replacing
-`branch` or `tag`) and `uv.lock` is updated. The commit is the tip of the
-branch, or `--ref` (a commit, tag or branch; one source only).
 
 ### gh-release
 

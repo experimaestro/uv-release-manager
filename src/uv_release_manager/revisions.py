@@ -1,4 +1,5 @@
-"""Moving git sources to other commits (``update-ref``)
+"""Commits of the git sources: where the pinned commit stands, and moving
+it to other commits (``update``)
 
 The commits are read from the cached, tree-less clones of the dependencies
 (see :func:`update.mirror`).
@@ -13,8 +14,8 @@ from packaging.utils import canonicalize_name
 from .git import GitError, git
 from .sources import Project
 
-#: Commits listed by default
-DEFAULT_RANGE = "-10.."
+#: Last commits of the branch shown
+CONTEXT = 5
 
 DATE = re.compile(r"^\d{4}-\d{2}-\d{2}([ T][\d:]+)?$")
 
@@ -26,6 +27,14 @@ class Commit:
     #: Branches and tags pointing to the commit
     refs: list[str]
     subject: str
+
+
+@dataclass
+class Gap:
+    """Commits that are not shown"""
+
+    #: Their number (None: the pinned commit is not on the branch)
+    count: int | None
 
 
 def log_args(spec: str, tip: str) -> list[str]:
@@ -112,3 +121,25 @@ def set_rev(project: Project, name: str, commit: str) -> bool:
             del source[key]
     source["rev"] = commit
     return True
+
+
+def is_ancestor(clone: Path, commit: str, ref: str) -> bool:
+    try:
+        git("merge-base", "--is-ancestor", commit, ref, cwd=clone)
+    except GitError:
+        return False
+    return True
+
+
+def context(clone: Path, pinned: str, tip: str, last: int = CONTEXT):
+    """The last commits of the branch, then (if not among them) a gap and the
+    pinned commit: a list of :class:`Commit` and :class:`Gap`"""
+    items: list[Commit | Gap] = log(clone, f"-{last}..", tip)
+    if any(c.sha == pinned for c in items):
+        return items
+    if is_ancestor(clone, pinned, tip):
+        if (gap := behind(clone, pinned, tip) - len(items)) > 0:
+            items.append(Gap(gap))
+    else:
+        items.append(Gap(None))
+    return items + log(clone, "-1..", pinned)

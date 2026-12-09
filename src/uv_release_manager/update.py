@@ -1,4 +1,4 @@
-"""Moving git sources to releases
+"""Moving git sources to releases (or other commits, see :mod:`revisions`)
 
 For a git source pinned to a commit, two releases are candidates:
 
@@ -19,7 +19,7 @@ from pathlib import Path
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-from .git import GitError, RemoteRefs, git, tag_version
+from .git import GitError, git, tag_version
 from . import pypi
 from .sources import Dependency, Project, locked_commits
 
@@ -57,7 +57,6 @@ def mirror(url: str) -> Path:
 @dataclass
 class Candidates:
     name: str
-    url: str
     commit: str
     #: Released version of the commit itself (None if not released)
     current: tuple[Version, str] | None
@@ -65,6 +64,8 @@ class Candidates:
     next: tuple[Version, str] | None
     #: Latest release containing the commit
     latest: tuple[Version, str] | None
+    #: Versions on PyPI
+    published: frozenset[Version]
 
 
 def release_tags(tags, published) -> list[tuple[Version, str]]:
@@ -78,30 +79,31 @@ def release_tags(tags, published) -> list[tuple[Version, str]]:
     return sorted(found)
 
 
-def candidates(name: str, source: dict, locked: str | None) -> Candidates:
-    url = source["git"]
-    refs = RemoteRefs(url)
-    commit = locked or refs.commit(
-        rev=source.get("rev"), tag=source.get("tag"), branch=source.get("branch")
-    )
+def candidates(name: str, clone: Path, commit: str) -> Candidates:
+    """The releases containing ``commit`` (in the clone of the source)"""
     published = pypi.published_versions(name)
-    current = refs.versions(commit)
-    current = (current[0][0], current[0][1]) if current else None
-
-    repo = mirror(url)
-    try:
-        containing = git("tag", "--contains", commit, cwd=repo).split()
-    except GitError:
-        raise GitError(f"{name}: commit {commit[:12]} is not in {url}") from None
+    tagged = [
+        (version, tag)
+        for tag in git("tag", "--points-at", commit, cwd=clone).split()
+        if (version := tag_version(tag)) is not None
+    ]
+    containing = git("tag", "--contains", commit, cwd=clone).split()
     after = release_tags(containing, published)
     return Candidates(
         name,
-        url,
         commit,
-        current,
+        max(tagged, default=None),
         after[0] if after else None,
         after[-1] if after else None,
+        published,
     )
+
+
+def release_at(clone: Path, commit: str, published) -> tuple[Version, str] | None:
+    """The (highest) published release tagged on ``commit``"""
+    tags = git("tag", "--points-at", commit, cwd=clone).split()
+    releases = release_tags(tags, published)
+    return releases[-1] if releases else None
 
 
 def git_sources(project: Project) -> list[tuple[str, dict, list[Dependency]]]:
